@@ -8,8 +8,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, literal, select
+from sqlalchemy.orm import Session, selectinload
 
 from database import Base, SessionLocal, engine, get_db
 from models import Role, Skill, User, user_skills
@@ -56,6 +56,13 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _user_load_opts():
+    """Eager-load a user's role and skills in two extra queries (regardless of
+    how many users are returned) instead of one lazy query *per user*. This is
+    what prevents the N+1 query problem when serialising lists of users."""
+    return (selectinload(User.role), selectinload(User.skills))
+
+
 def _ensure_unique_name(db: Session, model, name: str, exclude_id: int | None = None):
     """Raise 409 if another row of `model` already has this name (case-insensitive)."""
     q = select(model).where(func.lower(model.name) == name.lower())
@@ -234,7 +241,13 @@ def admin_search(
 
     sort_col = SORT_FIELDS.get(sort_by, User.name)
     sort_col = sort_col.desc() if order == "desc" else sort_col.asc()
-    q = q.order_by(sort_col).offset((page - 1) * page_size).limit(page_size)
+    # Eager-load relations only on the page of results we actually return.
+    q = (
+        q.order_by(sort_col)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .options(*_user_load_opts())
+    )
 
     items = db.scalars(q).all()
     pages = (total + page_size - 1) // page_size
@@ -252,10 +265,12 @@ def admin_search(
 # ---------------------------------------------------------------------------
 @app.get("/api/users", response_model=list[UserOut])
 def list_users(db: Session = Depends(get_db)):
-    return [
-        _user_out(u)
-        for u in db.scalars(select(User).order_by(User.created_at.desc())).all()
-    ]
+    stmt = (
+        select(User)
+        .options(*_user_load_opts())
+        .order_by(User.created_at.desc())
+    )
+    return [_user_out(u) for u in db.scalars(stmt).all()]
 
 
 @app.get("/api/users/{user_id}", response_model=UserOut)
@@ -272,31 +287,52 @@ def get_user(user_id: int, db: Session = Depends(get_db)):
 # the MVP ranking (data is stored for a future geo feature).
 # ---------------------------------------------------------------------------
 @app.get("/api/users/{user_id}/similar", response_model=list[SimilarUserOut])
-def similar_users(user_id: int, db: Session = Depends(get_db)):
+def similar_users(
+    user_id: int,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
     me = db.get(User, user_id)
     if not me:
         raise HTTPException(status_code=404, detail="User not found.")
 
-    my_skill_ids = {s.id for s in me.skills}
-    results: list[SimilarUserOut] = []
+    my_skill_ids = [s.id for s in me.skills]
 
-    others = db.scalars(select(User).where(User.id != user_id)).all()
-    for other in others:
-        shared = [s for s in other.skills if s.id in my_skill_ids]
-        same_role = other.role_id == me.role_id
-        # Weight: each shared skill = 1 point, same role = 2 points.
-        score = len(shared) + (2 if same_role else 0)
-        if score == 0:
-            continue
+    # Score, filter and rank in the DATABASE, then return only the top `limit`
+    # rows — instead of loading every user into memory and sorting in Python.
+    # Number of the candidate's skills that overlap mine (correlated subquery):
+    shared_count = (
+        select(func.count())
+        .select_from(user_skills)
+        .where(user_skills.c.user_id == User.id)
+        .where(user_skills.c.skill_id.in_(my_skill_ids))
+        .correlate(User)
+        .scalar_subquery()
+    ) if my_skill_ids else literal(0)
+    # Same-role bonus of 2 points.
+    role_bonus = case((User.role_id == me.role_id, 2), else_=0)
+    score_expr = shared_count + role_bonus
+
+    stmt = (
+        select(User, score_expr.label("score"))
+        .where(User.id != user_id)
+        .where(score_expr > 0)
+        .order_by(score_expr.desc(), User.name.asc())
+        .limit(limit)
+        .options(*_user_load_opts())
+    )
+
+    my_skill_id_set = set(my_skill_ids)
+    results: list[SimilarUserOut] = []
+    for other, score in db.execute(stmt).all():
+        shared = [s.name for s in other.skills if s.id in my_skill_id_set]
         base = _user_out(other).model_dump()
         results.append(
             SimilarUserOut(
                 **base,
-                score=score,
-                same_role=same_role,
-                shared_skills=[s.name for s in shared],
+                score=int(score),
+                same_role=other.role_id == me.role_id,
+                shared_skills=shared,
             )
         )
-
-    results.sort(key=lambda u: (-u.score, u.name))
     return results

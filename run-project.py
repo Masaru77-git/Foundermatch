@@ -62,24 +62,55 @@ def check_prerequisites() -> str:
     return npm
 
 
+def backend_deps_installed() -> bool:
+    """True if the venv already has the core backend libraries importable.
+    Lets us skip the network install entirely on later runs (works offline)."""
+    if not venv_python().exists():
+        return False
+    probe = subprocess.run(
+        [str(venv_python()), "-c", "import fastapi, uvicorn, sqlalchemy, pydantic"],
+        capture_output=True,
+    )
+    return probe.returncode == 0
+
+
 def setup_backend() -> None:
     venv_dir = BACKEND / "venv"
-    if not venv_python().exists():
+    fresh = not venv_python().exists()
+    if fresh:
         say("Creating the backend virtual environment (one-time setup)...")
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
     else:
         say("Backend virtual environment already exists. Skipping creation.")
 
-    say("Installing/updating backend Python libraries...")
+    # If the libraries are already installed, don't touch the network — this is
+    # the normal case and keeps startup fast and offline-friendly.
+    if backend_deps_installed():
+        say("Backend libraries already installed. Skipping download.")
+        return
+
+    say("Installing backend Python libraries (needs internet, one-time)...")
+    # Upgrading pip is best-effort; never let it block startup.
     subprocess.run(
         [str(venv_python()), "-m", "pip", "install", "--quiet", "--upgrade", "pip"],
-        check=True,
+        check=False,
     )
-    subprocess.run(
-        [str(venv_python()), "-m", "pip", "install", "--quiet", "-r",
-         str(BACKEND / "requirements.txt")],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [str(venv_python()), "-m", "pip", "install", "--quiet", "-r",
+             str(BACKEND / "requirements.txt")],
+            check=True,
+        )
+    except subprocess.CalledProcessError:
+        if fresh:
+            fail(
+                "Could not install the backend libraries.\n"
+                "    Please check your internet connection and run the command again."
+            )
+        # venv exists but is incomplete and we're likely offline: warn, then try
+        # to start anyway with whatever is installed.
+        say("WARNING: couldn't install backend libraries (are you offline?). "
+            "Trying to start with what's already there.")
 
 
 def npm_install_if_needed(npm: str, folder: Path, label: str) -> None:
